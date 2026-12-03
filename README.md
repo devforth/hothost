@@ -24,7 +24,7 @@ For each host it allows to see:
 * RAM size and current RAM ussage
 * See whether SWAP is enabled and whether it is used
 
-## [👉🏼 STEP BY STEP INSTALLATION GUIDE](https://devforth.io/blog/critical-server-alerts-with-hothost-open-source-quick-to-setup-disk-ram-notifier/)
+## [👉🏼 STEP BY STEP INSTALLATION GUIDE](https://devforth.io/insights/critical-server-alerts-with-hothost-open-source-quick-to-setup-diskram-notifier/)
 
 # Preview
 
@@ -63,7 +63,7 @@ For HTTPS you can use anything, most simple options:
 - Nginx or Traefik with connected external certificate or free Let's Encrypt certificate
 - Free Cloudflare CDN which terminates SSL and gives additional layer of security.
 
-We recommend you to check guide how to [setup HotHost with free Cloudflare plan and EC2 Nano](https://devforth.io/blog/critical-server-alerts-with-hothost-open-source-quick-to-setup-disk-ram-notifier/)
+We recommend you to check guide how to [setup HotHost with free Cloudflare plan and EC2 Nano](https://devforth.io/insights/critical-server-alerts-with-hothost-open-source-quick-to-setup-diskram-notifier/)
 
 If you have existing Docker/Compose stacks, you can use snippets below:
 
