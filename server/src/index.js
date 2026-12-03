@@ -25,6 +25,7 @@ import { startSelfCheck } from "./selfCheck.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = path.join(__dirname, "..");
+const PUBLIC_VIEW_PATHS = ["/", "/home", "/home/http-monitor"];
 
 async function main() {
   await database.read();
@@ -83,7 +84,7 @@ async function main() {
     })
   );
 
-  app.use(express.static(`${rootDir}/frontend/dist`));
+  app.use(express.static(`${rootDir}/frontend/dist`, { index: false }));
   app.use(authMiddleware);
 
   app.use("/api/", apiRouter);
@@ -91,6 +92,9 @@ async function main() {
   app.use("/v2/", nextApiRouter);
 
   app.get("*", function (request, response) {
+    if (!env.WEB_PUBLIC_VIEW_ENABLED || !PUBLIC_VIEW_PATHS.includes(request.path)) {
+      response.set("X-Robots-Tag", "noindex");
+    }
     response.sendFile(path.resolve("frontend/dist/index.html"));
   });
 
