@@ -11,10 +11,10 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "nodemailer": "^6.7.5",
-    "webpack": "^5.72.0"
+    "nodemailer": "^10.6.6",
+    "webpack": "^5.113.0"
   },
   "devDependencies": {
-    "webpack-cli": "^4.9.2"
+    "webpack-cli": "^7.3.3"
   }
 }
