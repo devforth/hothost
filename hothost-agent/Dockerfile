@@ -13,10 +13,12 @@ RUN make ps/pscommand
 FROM ubuntu:26.04
 COPY --from=psbuilder /procps/ps/pscommand /pscommand
 
+# pebble: the service manager the Ubuntu rock ships outside any package, so apt never updates it and its Go
+# carries CVEs; the agent starts getinfo.sh itself and never runs it
 RUN apt-get update -y && \
   apt-get upgrade -y && \
   apt-get install -y --no-install-recommends curl ca-certificates moreutils && \
-  rm -rf /var/lib/apt/lists/*
+  rm -rf /var/lib/apt/lists/* /usr/bin/pebble
 ADD getinfo.sh .
 
 # run getinfo.sh with nice 19
