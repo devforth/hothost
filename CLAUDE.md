@@ -19,6 +19,7 @@ Backend (from `server/`):
 npm ci
 npm start          # cross-env ENV=local nodemon src/index.js  — listens on :8007
 npm test           # same as start, but with --inspect for the Node debugger
+npm run test:api   # API tests (node:test), run in a temporary folder, no running server needed
 ```
 
 Frontend (from `server/frontend/`):
@@ -32,7 +33,7 @@ Default local admin credentials (only in `ENV=local`): `admin` / `123456` (see `
 
 Docker image builds: `server/build.sh` and `hothost-agent/build.sh` build and push to Docker Hub. The version is hardcoded at the top of each script — bump it there when releasing.
 
-There is no test suite and no linter configured.
+Tests live in `server/test/` and cover only the HTTP monitor API. There is no linter configured.
 
 ## Architecture notes
 

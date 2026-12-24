@@ -198,9 +198,11 @@ router.get(
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    res
-      .status(200)
-      .json({ status: "success", code: 200, data: getHttpMonitor() });
+    res.status(200).json({
+      status: "success",
+      code: 200,
+      data: req.user ? getHttpMonitor() : getPublicHttpMonitor(),
+    });
   })
 );
 
@@ -319,7 +321,11 @@ router.post(
   mustBeAuthorizedView(async (req, res) => {
     const httpMonitorData = req.body;
 
-    const monitor = createMonitorDataset(httpMonitorData);
+    const monitor = normalizeHttpMonitor(createMonitorDataset(httpMonitorData));
+    const error = getHttpMonitorError(monitor);
+    if (error) {
+      return res.status(400).json({ error });
+    }
 
     database.data.httpMonitoringData.push(monitor);
     await database.write();
@@ -346,11 +352,31 @@ router.post(
     if (monitorIndex !== -1) {
       const prev = database.data.httpMonitoringData[monitorIndex];
       const prevInterval = prev.monitor_interval;
-      database.data.httpMonitoringData[monitorIndex] = {
-        ...database.data.httpMonitoringData[monitorIndex],
+      const passwordIsSent = !!newSettings.password;
+      // the password is never sent to the browser, so an empty one means "keep the saved one"
+      if (newSettings.enable_auth && !passwordIsSent) {
+        newSettings.password = prev.password || "";
+      }
+      const next = normalizeHttpMonitor({
+        ...prev,
         last_rss_feed_time: new Date().getTime(),
         ...newSettings,
-      };
+      });
+      const error = getHttpMonitorError(next);
+      if (error) {
+        return res.status(400).json({ error });
+      }
+      // otherwise any user could get the saved password by pointing the monitor to own server
+      if (
+        next.password &&
+        !passwordIsSent &&
+        getOrigin(next.URL) !== getOrigin(prev.URL)
+      ) {
+        return res.status(400).json({
+          error: "Site address was changed, enter the password again",
+        });
+      }
+      database.data.httpMonitoringData[monitorIndex] = next;
       await database.write();
       if (
         typeof newSettings.monitor_interval !== "undefined" &&
@@ -610,6 +636,48 @@ const getSettings = () => {
   };
 };
 
+const isHttpUrl = (url) => {
+  try {
+    return (
+      typeof url === "string" &&
+      /^https?:\/\//i.test(url) &&
+      !!new URL(url).hostname
+    );
+  } catch (e) {
+    return false;
+  }
+};
+
+// drops spaces around and fixes "https:/site.com" and "https:site.com"
+const normalizeUrl = (url) =>
+  typeof url === "string" ? url.trim().replace(/^(https?):[\\/]*/i, "$1://") : url;
+
+// protocol, host and port; urls saved by old versions may be not normalized
+const getOrigin = (url) => {
+  const normalized = normalizeUrl(url);
+  return isHttpUrl(normalized) ? new URL(normalized).origin : null;
+};
+
+const normalizeHttpMonitor = (monitor) => ({
+  ...monitor,
+  URL: normalizeUrl(monitor.URL),
+  // api clients may send a number, for example 200
+  key_word: typeof monitor.key_word === "number" ? String(monitor.key_word) : monitor.key_word,
+});
+
+const getHttpMonitorError = ({ URL: url, monitor_type, key_word }) => {
+  if (!isHttpUrl(url)) {
+    return "URL must be a valid http(s) url";
+  }
+  if (
+    ["keyword_exist", "keyword_not_exist"].includes(monitor_type) &&
+    (typeof key_word !== "string" || !key_word.trim())
+  ) {
+    return "Key word is required";
+  }
+  return null;
+};
+
 const getHttpMonitor = () => {
   const data = database.data.httpMonitoringData;
 
@@ -628,7 +696,7 @@ const getHttpMonitor = () => {
     certInfo: data.cert,
     interval: data.monitor_interval,
     login: data.login,
-    password: data.password,
+    hasPassword: !!data.password,
     keyWord: data.key_word,
     enabledPlugins: data.enabledPlugins,
     caseInsensitive: data.caseInsensitive,
@@ -642,6 +710,43 @@ const getHttpMonitor = () => {
       null,
   }));
 };
+
+// the only fields visitors without a login may get, add new ones here deliberately
+const PUBLIC_HTTP_MONITOR_FIELDS = [
+  "id",
+  "url",
+  "label",
+  "status",
+  "sslWarning",
+  "certificateExpireDate",
+  "monitorLastEventsTs",
+  "errno",
+  "sslError",
+  "monitor_type",
+  "certInfo",
+  "groupId",
+  "groupName",
+];
+
+// drops the parts of the url that may hold secrets: user:password@, ?query and #hash
+const getPublicUrl = (rawUrl) => {
+  try {
+    const { protocol, host, pathname } = new URL(rawUrl);
+    return ["http:", "https:"].includes(protocol)
+      ? `${protocol}//${host}${pathname}`
+      : "";
+  } catch (e) {
+    return "";
+  }
+};
+
+const getPublicHttpMonitor = () =>
+  getHttpMonitor().map((monitor) => ({
+    ...Object.fromEntries(
+      PUBLIC_HTTP_MONITOR_FIELDS.map((field) => [field, monitor[field]])
+    ),
+    url: getPublicUrl(monitor.url),
+  }));
 
 router.get(
   "/getSettings",

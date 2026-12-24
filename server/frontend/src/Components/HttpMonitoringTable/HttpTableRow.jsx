@@ -21,10 +21,13 @@ const HttpTableRow = (props) => {
   const getAssignGroupId = props.getAssignGroupId;
 
   const humanMonitorType = () => {
+    // in public view the server does not send the keyword
+    const keyword = monitor.keyWord ? `Keyword "${monitor.keyWord}"` : 'Keyword';
+    const caseNote = monitor.keyWord && !monitor.caseInsensitive ? '(case sensitive)' : '';
     return {
       status_code: 'Status code is 200',
-      keyword_exist: `Keyword "${monitor.keyWord}" must exist ${!monitor.caseInsensitive ? '(case sensitive)' : ''}`,
-      keyword_not_exist: `Keyword "${monitor.keyWord}" must not exist ${!monitor.caseInsensitive ? '(case sensitive)' : ''}`,
+      keyword_exist: `${keyword} must exist ${caseNote}`,
+      keyword_not_exist: `${keyword} must not exist ${caseNote}`,
       rss_parser: 'RSS parser',
     }[monitor.monitor_type]
   }
@@ -82,9 +85,13 @@ const HttpTableRow = (props) => {
           >
             <p className="overflow-hidden max-w-[400px]  mobile:max-w-[250px] truncate  ">
               <span className="whitespace-">
-                <a href={monitor.url} target="_blank" className="">
-                  {monitor.url}
-                </a>
+                {monitor.url ? (
+                  <a href={monitor.url} target="_blank" className="">
+                    {monitor.url}
+                  </a>
+                ) : (
+                  "Invalid address"
+                )}
               </span>
               {monitor.label && monitor.label !== "" && (
                 <span className="bg-gray-200 text-gray-800 text-sm dark:text-white dark:bg-gray-700 rounded-lg font-semibold px-2.5 py-0.5 ml-1">
@@ -198,8 +205,8 @@ const HttpTableRow = (props) => {
             <OutsideHider state={dotsIsVisible} setstate={setDotsIsvisible}>
               <button
                 id={monitor.id}
-                onClick={(e) => {
-                  setChosenHost(e.target.id);
+                onClick={() => {
+                  setChosenHost(monitor.id);
                   setDotsIsvisible(!dotsIsVisible);
                 }}
               >
@@ -229,8 +236,8 @@ const HttpTableRow = (props) => {
                 <button
                   type="button"
                   id={monitor.id}
-                  onClick={(e) => {
-                    getLabelId(e.target.id);
+                  onClick={() => {
+                    getLabelId(monitor.id);
                     setDotsIsvisible(false);
                   }}
                   data-modal-toggle="modal_label-{{@index}}"
@@ -255,8 +262,8 @@ const HttpTableRow = (props) => {
                 <button
                   type="button"
                   id={monitor.id}
-                  onClick={(e) => {
-                    changeMonitorSetting(e.target.id);
+                  onClick={() => {
+                    changeMonitorSetting(monitor.id);
                     setDotsIsvisible(false);
                   }}
                   data-modal-toggle="modal_delete-{{@index}}"
@@ -286,8 +293,8 @@ const HttpTableRow = (props) => {
                 <button
                   type="button"
                   id={monitor.id}
-                  onClick={(e) => {
-                    getNOtificationOfMonitor(e.target.id);
+                  onClick={() => {
+                    getNOtificationOfMonitor(monitor.id);
                     setDotsIsvisible(false);
                   }}
                   data-modal-toggle="modal_delete-{{@index}}"
@@ -314,8 +321,8 @@ const HttpTableRow = (props) => {
                   <button
                     type="button"
                     id={monitor.id}
-                    onClick={(e) => {
-                      getRssFilters(e.target.id);
+                    onClick={() => {
+                      getRssFilters(monitor.id);
                       setDotsIsvisible(false);
                     }}
                     data-modal-toggle="modal_delete-{{@index}}"
@@ -343,8 +350,8 @@ const HttpTableRow = (props) => {
                 <button
                   type="button"
                   id={monitor.id}
-                  onClick={(e) => {
-                    getAssignGroupId(e.target.id);
+                  onClick={() => {
+                    getAssignGroupId(monitor.id);
                     setDotsIsvisible(false);
                   }}
                   className="mx-3 flex text-sm my-2 text-gray-900 dark:text-white hover:underline"
@@ -368,8 +375,8 @@ const HttpTableRow = (props) => {
                 <button
                   type="button"
                   id={monitor.id}
-                  onClick={(e) => {
-                    getDeleteId(e.target.id);
+                  onClick={() => {
+                    getDeleteId(monitor.id);
                     setDotsIsvisible(false);
                   }}
                   data-modal-toggle="modal_delete-{{@index}}"
