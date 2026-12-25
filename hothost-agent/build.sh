@@ -1,5 +1,5 @@
 #!/bin/bash
-version=1.0.7
+version=1.0.8
 docker build . -t devforth/hothost-agent:$version
 docker push devforth/hothost-agent:$version
 

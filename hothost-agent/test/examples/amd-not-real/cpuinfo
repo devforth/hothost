@@ -1,0 +1,29 @@
+# Not from a real machine: a short example written by hand in the format of /proc/cpuinfo
+processor	: 0
+vendor_id	: AuthenticAMD
+cpu family	: 25
+model		: 1
+model name	: AMD EPYC 7763 64-Core Processor
+stepping	: 1
+cpu MHz		: 2445.404
+cache size	: 512 KB
+siblings	: 2
+core id		: 0
+cpu cores	: 1
+flags		: fpu vme de pse tsc msr pae sse sse2 ht syscall nx rdtscp lm hypervisor lahf_lm svm
+bogomips	: 4890.80
+
+processor	: 1
+vendor_id	: AuthenticAMD
+cpu family	: 25
+model		: 1
+model name	: AMD EPYC 7763 64-Core Processor
+stepping	: 1
+cpu MHz		: 3243.120
+cache size	: 512 KB
+siblings	: 2
+core id		: 0
+cpu cores	: 1
+flags		: fpu vme de pse tsc msr pae sse sse2 ht syscall nx rdtscp lm hypervisor lahf_lm svm
+bogomips	: 4890.80
+

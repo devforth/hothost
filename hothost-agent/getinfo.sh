@@ -1,12 +1,233 @@
 #!/usr/bin/env bash
 
-# -------------------------------------------------------------------------------------------------
-# detect the kernel
+# $1: os-release file, $2: key. The file is only read as text, never run.
+# LC_ALL=C: without it sed in Alpine stops at bytes that are not UTF-8.
+read_os_release_value() {
+  sed -n "s/^$2=//p" "$1" 2>/dev/null | tail -n 1 |
+    LC_ALL=C sed -e 's/[[:space:]]*$//' -e "s/^\([\"']\)\(.*\)\1\$/\2/" -e 's/\\\(.\)/\1/g'
+}
 
-KERNEL_NAME="$(uname -s)"
-KERNEL_VERSION="$(uname -r)"
-ARCHITECTURE="$(uname -m)"
+# $1: HOST_OS or CONTAINER_OS, $2: os-release file, $3: lsb-release file
+set_os_from_file() {
+  local prefix="$1"
+  local file="$2"
+  local lsb_file="$3"
+  local key
+  local value
 
+  for key in NAME ID ID_LIKE VERSION VERSION_ID; do
+    value="$(read_os_release_value "$file" "$key")"
+    if [ "$key" = "VERSION" ] && [ -f "$file" ]; then
+      value="${value:-$(read_os_release_value "$file" VERSION_ID)}"
+      value="${value:-$(read_os_release_value "$lsb_file" DISTRIB_RELEASE)}"
+    fi
+    printf -v "${prefix}_${key}" '%s' "${value:-unknown}"
+  done
+
+  if [ -f "$file" ] && [ -s "$file" ]; then
+    printf -v "${prefix}_DETECTION" '%s' "$file"
+  else
+    printf -v "${prefix}_DETECTION" '%s' "unknown"
+  fi
+}
+
+# $1: root folder, empty on a real system
+detect_container() {
+  local root="$1"
+  local first_process_kind
+
+  SYSTEM_CONTAINER="$(systemd-detect-virt --container 2>/dev/null)"
+  SYSTEM_CONTAINER_DETECTION="systemd-detect-virt"
+  if [ -n "$SYSTEM_CONTAINER" ] && [ "$SYSTEM_CONTAINER" != "none" ]; then
+    return
+  fi
+
+  first_process_kind="$(cat "$root/proc/1/environ" 2>/dev/null | tr '\000' '\n' | sed -n 's/^container=//p')"
+  if [ -e "$root/.dockerenv" ]; then
+    SYSTEM_CONTAINER="docker"
+    SYSTEM_CONTAINER_DETECTION="/.dockerenv"
+  elif [ -e "$root/run/.containerenv" ]; then
+    SYSTEM_CONTAINER="podman"
+    SYSTEM_CONTAINER_DETECTION="/run/.containerenv"
+  elif [ -n "$KUBERNETES_SERVICE_HOST" ]; then
+    SYSTEM_CONTAINER="kubernetes"
+    SYSTEM_CONTAINER_DETECTION="KUBERNETES_SERVICE_HOST"
+  elif [ -n "$first_process_kind" ]; then
+    SYSTEM_CONTAINER="$first_process_kind"
+    SYSTEM_CONTAINER_DETECTION="/proc/1/environ"
+  elif [ -e "$root/host/etc/os-release" ]; then
+    SYSTEM_CONTAINER="unknown"
+    SYSTEM_CONTAINER_DETECTION="/host/etc/os-release"
+  elif grep -qsi microsoft "$root/proc/sys/kernel/osrelease"; then
+    SYSTEM_CONTAINER="wsl"
+    SYSTEM_CONTAINER_DETECTION="/proc/sys/kernel/osrelease"
+  else
+    SYSTEM_CONTAINER="none"
+    SYSTEM_CONTAINER_DETECTION="none"
+  fi
+}
+
+# For the user, LXC, WSL and OpenVZ are ordinary servers, unless the file of the host is mounted
+runs_directly_on_host() {
+  local root="$1"
+  case "$SYSTEM_CONTAINER" in
+    none) return 0 ;;
+    lxc | lxc-libvirt | wsl | openvz) [ ! -e "$root/host/etc/os-release" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+# $1: root folder, empty on a real system. Needs SYSTEM_CONTAINER.
+detect_os() {
+  local root="$1"
+  local own_file="$root/etc/os-release"
+  local key
+
+  if [ ! -e "$own_file" ]; then
+    own_file="$root/usr/lib/os-release"
+  fi
+
+  if runs_directly_on_host "$root"; then
+    set_os_from_file HOST_OS "$own_file" "$root/etc/lsb-release"
+    for key in NAME ID ID_LIKE VERSION VERSION_ID DETECTION; do
+      printf -v "CONTAINER_OS_$key" '%s' "none"
+    done
+  else
+    set_os_from_file HOST_OS "$root/host/etc/os-release" "$root/host/etc/lsb-release"
+    set_os_from_file CONTAINER_OS "$own_file" "$root/etc/lsb-release"
+  fi
+}
+
+detect_kernel() {
+  SYSTEM_KERNEL_NAME="$(uname -s 2>/dev/null)"
+  SYSTEM_KERNEL_VERSION="$(uname -r 2>/dev/null || cat /proc/sys/kernel/osrelease 2>/dev/null)"
+  SYSTEM_ARCHITECTURE="$(uname -m 2>/dev/null)"
+
+  SYSTEM_KERNEL_NAME="${SYSTEM_KERNEL_NAME:-unknown}"
+  SYSTEM_KERNEL_VERSION="${SYSTEM_KERNEL_VERSION:-unknown}"
+  SYSTEM_ARCHITECTURE="${SYSTEM_ARCHITECTURE:-unknown}"
+}
+
+# $1: cpuinfo file, $2: key
+read_cpuinfo_value() {
+  sed -n "s/^$2[[:space:]]*:[[:space:]]*//p" "$1" 2>/dev/null | head -n 1
+}
+
+# $1: key. lscpu prints "-" when it does not know the value.
+read_lscpu_value() {
+  LC_ALL=C lscpu 2>/dev/null | sed -n "s/^[[:space:]]*$1:[[:space:]]*//p" | head -n 1 | sed 's/^-$//'
+}
+
+# $1: cpuinfo file, $2: cpufreq folder. Prints Hz; the files in the folder have kHz, cpuinfo has MHz.
+read_cpu_freq() {
+  local khz
+  khz="$(cat "$2/base_frequency" 2>/dev/null || cat "$2/cpuinfo_max_freq" 2>/dev/null)"
+  if [ -n "$khz" ]; then
+    echo "${khz}000"
+  else
+    read_cpuinfo_value "$1" "cpu MHz" | LC_ALL=C awk '{ printf "%.0f", $1 * 1000000 }'
+  fi
+}
+
+# $1: cpuinfo file, $2: cpufreq folder
+detect_cpu() {
+  local lscpu_model
+
+  SYSTEM_CPU_LOGICAL_CPU_COUNT="$(grep -c '^processor[[:space:]]*:' "$1" 2>/dev/null)"
+  SYSTEM_CPU_VENDOR="$(read_cpuinfo_value "$1" vendor_id)"
+  SYSTEM_CPU_MODEL="$(read_cpuinfo_value "$1" "model name")"
+  SYSTEM_CPU_FREQ="$(read_cpu_freq "$1" "$2")"
+  SYSTEM_CPU_DETECTION="/proc/cpuinfo"
+
+  # On ARM cpuinfo has only number codes or a general name like "ARMv7 Processor rev 3 (v7l)"
+  if [ -z "$SYSTEM_CPU_MODEL" ] || [[ "$SYSTEM_CPU_MODEL" = ARMv* ]]; then
+    lscpu_model="$(read_lscpu_value "Model name")"
+    if [ -n "$lscpu_model" ]; then
+      SYSTEM_CPU_MODEL="$lscpu_model"
+      SYSTEM_CPU_DETECTION="lscpu"
+    fi
+  fi
+  if [ -z "$SYSTEM_CPU_VENDOR" ]; then
+    SYSTEM_CPU_VENDOR="$(read_lscpu_value "Vendor ID")"
+  fi
+  if [ "${SYSTEM_CPU_LOGICAL_CPU_COUNT:-0}" = "0" ]; then
+    SYSTEM_CPU_LOGICAL_CPU_COUNT="$(read_lscpu_value "CPU(s)")"
+  fi
+
+  if [ -z "$SYSTEM_CPU_MODEL" ]; then
+    SYSTEM_CPU_DETECTION="unknown"
+  fi
+  SYSTEM_CPU_LOGICAL_CPU_COUNT="${SYSTEM_CPU_LOGICAL_CPU_COUNT:-unknown}"
+  SYSTEM_CPU_VENDOR="${SYSTEM_CPU_VENDOR:-unknown}"
+  SYSTEM_CPU_MODEL="${SYSTEM_CPU_MODEL:-unknown}"
+  SYSTEM_CPU_FREQ="${SYSTEM_CPU_FREQ:-unknown}"
+}
+
+# $1: meminfo file, $2: key. The file has kB, the result is in bytes.
+# printf: old versions of awk print big numbers like 4.03659e+10.
+read_meminfo_bytes() {
+  local bytes
+  bytes="$(awk -v key="$2:" '$1 == key { printf "%.0f", $2 * 1024 }' "$1" 2>/dev/null)"
+  echo "${bytes:-unknown}"
+}
+
+# $1: meminfo file
+detect_memory() {
+  SYSTEM_TOTAL_RAM="$(read_meminfo_bytes "$1" MemTotal)"
+  SYSTEM_FREE_RAM="$(read_meminfo_bytes "$1" MemAvailable)"
+  SYSTEM_TOTAL_SWAP="$(read_meminfo_bytes "$1" SwapTotal)"
+  SYSTEM_FREE_SWAP="$(read_meminfo_bytes "$1" SwapFree)"
+  if [ "$SYSTEM_TOTAL_RAM" = "unknown" ]; then
+    SYSTEM_RAM_DETECTION="unknown"
+  else
+    SYSTEM_RAM_DETECTION="/proc/meminfo"
+  fi
+}
+
+# $1: cpuinfo file
+detect_virtualization() {
+  SYSTEM_VIRTUALIZATION="$(systemd-detect-virt --vm 2>/dev/null)"
+  SYSTEM_VIRT_DETECTION="systemd-detect-virt"
+  if [ "$SYSTEM_VIRTUALIZATION" = "vm-other" ]; then
+    SYSTEM_VIRTUALIZATION="hypervisor"
+  fi
+
+  if [ -z "$SYSTEM_VIRTUALIZATION" ]; then
+    SYSTEM_VIRTUALIZATION="$(read_lscpu_value "Hypervisor vendor" | tr '[:upper:]' '[:lower:]')"
+    SYSTEM_VIRT_DETECTION="lscpu"
+  fi
+  if [ -z "$SYSTEM_VIRTUALIZATION" ]; then
+    SYSTEM_VIRT_DETECTION="/proc/cpuinfo"
+    if grep -qsE '^flags.* hypervisor( |$)' "$1"; then
+      SYSTEM_VIRTUALIZATION="hypervisor"
+    elif grep -qs '^flags' "$1"; then
+      SYSTEM_VIRTUALIZATION="none"
+    else
+      # ARM has no such flag
+      SYSTEM_VIRTUALIZATION="unknown"
+      SYSTEM_VIRT_DETECTION="unknown"
+    fi
+  fi
+}
+
+# $1: root folder, empty on a real system. k3s and MicroK8s (kubelite) have kubelet inside their own process.
+detect_kubernetes() {
+  if [ -n "$KUBERNETES_SERVICE_HOST" ] ||
+    grep -qsxE 'kubelet|kubelite|k3s.*' "$1"/proc/[0-9]*/comm "$1"/host/proc/[0-9]*/comm; then
+    HOST_IS_K8S_NODE="true"
+  else
+    HOST_IS_K8S_NODE="false"
+  fi
+}
+
+escape_json() {
+  printf '%s' "$1" | LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\000-\037'
+}
+
+# Set only by the tests: they load the functions without starting the agent
+if [ -n "$HOTHOST_TEST_LOAD_ONLY" ]; then
+  return 0 2>/dev/null
+fi
 
 CLOUDFLARE_RESPONSE=$( curl -s https://www.cloudflare.com/cdn-cgi/trace )
 HOST_PUBLIC_IP_COUNTRY=`echo "$CLOUDFLARE_RESPONSE" | grep loc | cut -f 2 -d '='`
@@ -14,370 +235,23 @@ HOST_PUBLIC_IP=`echo "$CLOUDFLARE_RESPONSE" | grep ip | cut -f 2 -d '='`
 
 HOST_PUBLIC_IP_FALLBACK=`curl -s ifconfig.me`
 
-
-# -------------------------------------------------------------------------------------------------
-# detect the virtualization and possibly the container technology
-
-CONTAINER="unknown"
-CONT_DETECTION="none"
-CONTAINER_IS_OFFICIAL_IMAGE="${OFFICIAL_IMAGE:-false}"
-
-if [ -z "${VIRTUALIZATION}" ]; then
-  VIRTUALIZATION="unknown"
-  VIRT_DETECTION="none"
-
-  if [ -n "$(command -v systemd-detect-virt 2> /dev/null)" ]; then
-    VIRTUALIZATION="$(systemd-detect-virt -v)"
-    VIRT_DETECTION="systemd-detect-virt"
-    CONTAINER=${CONTAINER:-$(systemd-detect-virt -c)}
-    CONT_DETECTION="systemd-detect-virt"
-  else
-    if grep -q "^flags.*hypervisor" /proc/cpuinfo 2> /dev/null; then
-      VIRTUALIZATION="hypervisor"
-      VIRT_DETECTION="/proc/cpuinfo"
-    elif [ -n "$(command -v dmidecode)" ] && dmidecode -s system-product-name 2> /dev/null | grep -q "VMware\|Virtual\|KVM\|Bochs"; then
-      VIRTUALIZATION="$(dmidecode -s system-product-name)"
-      VIRT_DETECTION="dmidecode"
-    else
-      VIRTUALIZATION="none"
-    fi
-  fi
-  if [ -z "${VIRTUALIZATION}" ]; then
-    # Output from the command is outside of spec
-    VIRTUALIZATION="unknown"
-  fi
-else
-  # Passed from outside - probably in docker run
-  VIRT_DETECTION="provided"
-fi
-
-# -------------------------------------------------------------------------------------------------
-# detect containers with heuristics
-
-if [ "${CONTAINER}" = "unknown" ]; then
-  if [ -f /proc/1/sched ]; then
-    IFS='(, ' read -r process _ < /proc/1/sched
-    if [ "${process}" = "netdata" ]; then
-      CONTAINER="container"
-      CONT_DETECTION="process"
-    fi
-  fi
-  # ubuntu and debian supply /bin/running-in-container
-  # https://www.apt-browse.org/browse/ubuntu/trusty/main/i386/upstart/1.12.1-0ubuntu4/file/bin/running-in-container
-  if /bin/running-in-container > /dev/null 2>&1; then
-    CONTAINER="container"
-    CONT_DETECTION="/bin/running-in-container"
-  fi
-
-  # lxc sets environment variable 'container'
-  #shellcheck disable=SC2154
-  if [ -n "${container}" ]; then
-    CONTAINER="lxc"
-    CONT_DETECTION="containerenv"
-  fi
-
-  # docker creates /.dockerenv
-  # http://stackoverflow.com/a/25518345
-  if [ -f "/.dockerenv" ]; then
-    CONTAINER="docker"
-    CONT_DETECTION="dockerenv"
-  fi
-
-fi
-
-# -------------------------------------------------------------------------------------------------
-# detect the operating system
-
-# Initially assume all OS detection values are for a container, these are moved later if we are bare-metal
-
-CONTAINER_OS_DETECTION="unknown"
-CONTAINER_NAME="unknown"
-CONTAINER_VERSION="unknown"
-CONTAINER_VERSION_ID="unknown"
-CONTAINER_ID="unknown"
-CONTAINER_ID_LIKE="unknown"
-
-if [ "${KERNEL_NAME}" = "Darwin" ]; then
-  CONTAINER_ID=$(sw_vers -productName)
-  CONTAINER_ID_LIKE="mac"
-  CONTAINER_NAME="mac"
-  CONTAINER_VERSION=$(sw_vers -productVersion)
-  CONTAINER_OS_DETECTION="sw_vers"
-elif [ "${KERNEL_NAME}" = "FreeBSD" ]; then
-  CONTAINER_ID="FreeBSD"
-  CONTAINER_ID_LIKE="FreeBSD"
-  CONTAINER_NAME="FreeBSD"
-  CONTAINER_OS_DETECTION="uname"
-  CONTAINER_VERSION=$(uname -r)
-  KERNEL_VERSION=$(uname -K)
-else
-  if [ -f "/etc/os-release" ]; then
-    eval "$(grep -E "^(NAME|ID|ID_LIKE|VERSION|VERSION_ID)=" < /etc/os-release | sed 's/^/CONTAINER_/')"
-    CONTAINER_OS_DETECTION="/etc/os-release"
-  fi
-
-  # shellcheck disable=SC2153
-  if [ "${CONTAINER_NAME}" = "unknown" ] || [ "${CONTAINER_VERSION}" = "unknown" ] || [ "${CONTAINER_ID}" = "unknown" ]; then
-    if [ -f "/etc/lsb-release" ]; then
-      if [ "${CONTAINER_OS_DETECTION}" = "unknown" ]; then
-        CONTAINER_OS_DETECTION="/etc/lsb-release"
-      else
-        CONTAINER_OS_DETECTION="Mixed"
-      fi
-      DISTRIB_ID="unknown"
-      DISTRIB_RELEASE="unknown"
-      DISTRIB_CODENAME="unknown"
-      eval "$(grep -E "^(DISTRIB_ID|DISTRIB_RELEASE|DISTRIB_CODENAME)=" < /etc/lsb-release)"
-      if [ "${CONTAINER_NAME}" = "unknown" ]; then CONTAINER_NAME="${DISTRIB_ID}"; fi
-      if [ "${CONTAINER_VERSION}" = "unknown" ]; then CONTAINER_VERSION="${DISTRIB_RELEASE}"; fi
-      if [ "${CONTAINER_ID}" = "unknown" ]; then CONTAINER_ID="${DISTRIB_CODENAME}"; fi
-    fi
-    if [ -n "$(command -v lsb_release 2> /dev/null)" ]; then
-      if [ "${CONTAINER_OS_DETECTION}" = "unknown" ]; then
-        CONTAINER_OS_DETECTION="lsb_release"
-      else
-        CONTAINER_OS_DETECTION="Mixed"
-      fi
-      if [ "${CONTAINER_NAME}" = "unknown" ]; then CONTAINER_NAME="$(lsb_release -is 2> /dev/null)"; fi
-      if [ "${CONTAINER_VERSION}" = "unknown" ]; then CONTAINER_VERSION="$(lsb_release -rs 2> /dev/null)"; fi
-      if [ "${CONTAINER_ID}" = "unknown" ]; then CONTAINER_ID="$(lsb_release -cs 2> /dev/null)"; fi
-    fi
-  fi
-fi
-
-# If Netdata is not running in a container then use the local detection as the host
-HOST_OS_DETECTION="unknown"
-HOST_NAME="unknown"
-HOST_VERSION="unknown"
-HOST_VERSION_ID="unknown"
-HOST_ID="unknown"
-HOST_ID_LIKE="unknown"
-
-# 'systemd-detect-virt' returns 'none' if there is no hardware/container virtualization.
-if [ "${CONTAINER}" = "unknown" ] || [ "${CONTAINER}" = "none" ]; then
-  for v in NAME ID ID_LIKE VERSION VERSION_ID OS_DETECTION; do
-    eval "HOST_$v=\$CONTAINER_$v; CONTAINER_$v=none"
-  done
-else
-  # Otherwise try and use a user-supplied bind-mount into the container to resolve the host details
-  if [ -e "/host/etc/os-release" ]; then
-    eval "$(grep -E "^(NAME|ID|ID_LIKE|VERSION|VERSION_ID)=" < /host/etc/os-release | sed 's/^/HOST_/')"
-    HOST_OS_DETECTION="/host/etc/os-release"
-  fi
-  if [ "${HOST_NAME}" = "unknown" ] || [ "${HOST_VERSION}" = "unknown" ] || [ "${HOST_ID}" = "unknown" ]; then
-    if [ -f "/host/etc/lsb-release" ]; then
-      if [ "${HOST_OS_DETECTION}" = "unknown" ]; then
-        HOST_OS_DETECTION="/etc/lsb-release"
-      else
-        HOST_OS_DETECTION="Mixed"
-      fi
-      DISTRIB_ID="unknown"
-      DISTRIB_RELEASE="unknown"
-      DISTRIB_CODENAME="unknown"
-      eval "$(grep -E "^(DISTRIB_ID|DISTRIB_RELEASE|DISTRIB_CODENAME)=" < /etc/lsb-release)"
-      if [ "${HOST_NAME}" = "unknown" ]; then HOST_NAME="${DISTRIB_ID}"; fi
-      if [ "${HOST_VERSION}" = "unknown" ]; then HOST_VERSION="${DISTRIB_RELEASE}"; fi
-      if [ "${HOST_ID}" = "unknown" ]; then HOST_ID="${DISTRIB_CODENAME}"; fi
-    fi
-  fi
-fi
-
 if [ -f "/host/etc/hostname" ]; then
   HOSTNAME=`cat /host/etc/hostname`
 else
   HOSTNAME=`cat /etc/hostname`
 fi
 
-# -------------------------------------------------------------------------------------------------
-# Detect information about the CPU
+detect_container ""
+detect_os ""
+detect_kernel
+detect_cpu /proc/cpuinfo /sys/devices/system/cpu/cpu0/cpufreq
+detect_virtualization /proc/cpuinfo
+detect_kubernetes ""
 
-LCPU_COUNT="unknown"
-CPU_MODEL="unknown"
-CPU_VENDOR="unknown"
-CPU_FREQ="unknown"
-CPU_INFO_SOURCE="none"
-
-possible_cpu_freq=""
-nproc="$(command -v nproc)"
-lscpu="$(command -v lscpu)"
-lscpu_output=""
-dmidecode="$(command -v dmidecode)"
-dmidecode_output=""
-
-if [ -n "${lscpu}" ] && lscpu > /dev/null 2>&1; then
-  lscpu_output="$(LC_NUMERIC=C ${lscpu} 2> /dev/null)"
-  CPU_INFO_SOURCE="lscpu"
-  LCPU_COUNT="$(echo "${lscpu_output}" | grep "^CPU(s):" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  CPU_VENDOR="$(echo "${lscpu_output}" | grep "^Vendor ID:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  CPU_MODEL="$(echo "${lscpu_output}" | grep "^Model name:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  possible_cpu_freq="$(echo "${lscpu_output}" | grep -F "CPU max MHz:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -o '^[0-9]*')"
-  if [ -z "$possible_cpu_freq" ]; then
-    possible_cpu_freq="$(echo "${lscpu_output}" | grep -F "CPU MHz:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -o '^[0-9]*')"
-  fi
-  if [ -z "$possible_cpu_freq" ]; then
-    possible_cpu_freq="$(echo "${lscpu_output}" | grep "^Model name:" | grep -Eo "[0-9\.]+GHz" | grep -o "^[0-9\.]*" | awk '{print int($0*1000)}')"
-  fi
-  [ -n "$possible_cpu_freq" ] && possible_cpu_freq="${possible_cpu_freq} MHz"
-elif [ -n "${dmidecode}" ] && dmidecode -t processor > /dev/null 2>&1; then
-  dmidecode_output="$(${dmidecode} -t processor 2> /dev/null)"
-  CPU_INFO_SOURCE="dmidecode"
-  LCPU_COUNT="$(echo "${dmidecode_output}" | grep -F "Thread Count:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  CPU_VENDOR="$(echo "${dmidecode_output}" | grep -F "Manufacturer:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  CPU_MODEL="$(echo "${dmidecode_output}" | grep -F "Version:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  possible_cpu_freq="$(echo "${dmidecode_output}" | grep -F "Current Speed:" | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-else
-  if [ -n "${nproc}" ]; then
-    CPU_INFO_SOURCE="nproc"
-    LCPU_COUNT="$(${nproc})"
-  elif [ "${KERNEL_NAME}" = FreeBSD ]; then
-    CPU_INFO_SOURCE="sysctl"
-    LCPU_COUNT="$(sysctl -n kern.smp.cpus)"
-    if ! possible_cpu_freq=$(sysctl -n machdep.tsc_freq 2> /dev/null); then
-      possible_cpu_freq=$(sysctl -n hw.model 2> /dev/null | grep -Eo "[0-9\.]+GHz" | grep -o "^[0-9\.]*" | awk '{print int($0*1000)}')
-      [ -n "$possible_cpu_freq" ] && possible_cpu_freq="${possible_cpu_freq} MHz"
-    fi
-  elif [ "${KERNEL_NAME}" = Darwin ]; then
-    CPU_INFO_SOURCE="sysctl"
-    LCPU_COUNT="$(sysctl -n hw.logicalcpu)"
-  elif [ -d /sys/devices/system/cpu ]; then
-    CPU_INFO_SOURCE="sysfs"
-    # This is potentially more accurate than checking `/proc/cpuinfo`.
-    LCPU_COUNT="$(find /sys/devices/system/cpu -mindepth 1 -maxdepth 1 -type d -name 'cpu*' | grep -cEv 'idle|freq')"
-  elif [ -f /proc/cpuinfo ]; then
-    CPU_INFO_SOURCE="procfs"
-    LCPU_COUNT="$(grep -c ^processor /proc/cpuinfo)"
-  fi
-
-  if [ "${KERNEL_NAME}" = Darwin ]; then
-    CPU_MODEL="$(sysctl -n machdep.cpu.brand_string)"
-    if [ "${ARCHITECTURE}" = "x86_64" ]; then
-      CPU_VENDOR="$(sysctl -n machdep.cpu.vendor)"
-    else
-      CPU_VENDOR="Apple"
-    fi
-    echo "${CPU_INFO_SOURCE}" | grep -qv sysctl && CPU_INFO_SOURCE="${CPU_INFO_SOURCE} sysctl"
-  elif uname --version 2> /dev/null | grep -qF 'GNU coreutils'; then
-    CPU_INFO_SOURCE="${CPU_INFO_SOURCE} uname"
-    CPU_MODEL="$(uname -p)"
-    CPU_VENDOR="$(uname -i)"
-  elif [ "${KERNEL_NAME}" = FreeBSD ]; then
-    if (echo "${CPU_INFO_SOURCE}" | grep -qv sysctl); then
-      CPU_INFO_SOURCE="${CPU_INFO_SOURCE} sysctl"
-    fi
-
-    CPU_MODEL="$(sysctl -n hw.model)"
-  elif [ -f /proc/cpuinfo ]; then
-    if (echo "${CPU_INFO_SOURCE}" | grep -qv procfs); then
-      CPU_INFO_SOURCE="${CPU_INFO_SOURCE} procfs"
-    fi
-
-    CPU_MODEL="$(grep -F "model name" /proc/cpuinfo | head -n 1 | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-    CPU_VENDOR="$(grep -F "vendor_id" /proc/cpuinfo | head -n 1 | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-  fi
-fi
-
-if [ "${KERNEL_NAME}" = Darwin ] && [ "${ARCHITECTURE}" = "x86_64" ]; then
-  CPU_FREQ="$(sysctl -n hw.cpufrequency)"
-elif [ -f /sys/devices/system/cpu/cpu0/cpufreq/base_frequency ]; then
-  if (echo "${CPU_INFO_SOURCE}" | grep -qv sysfs); then
-    CPU_INFO_SOURCE="${CPU_INFO_SOURCE} sysfs"
-  fi
-
-  value="$(cat /sys/devices/system/cpu/cpu0/cpufreq/base_frequency)"
-  CPU_FREQ="$((value * 1000))"
-elif [ -n "${possible_cpu_freq}" ]; then
-  CPU_FREQ="${possible_cpu_freq}"
-elif [ -f /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq ]; then
-  if (echo "${CPU_INFO_SOURCE}" | grep -qv sysfs); then
-    CPU_INFO_SOURCE="${CPU_INFO_SOURCE} sysfs"
-  fi
-
-  value="$(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq)"
-  CPU_FREQ="$((value * 1000))"
-elif [ -f /proc/cpuinfo ]; then
-  if (echo "${CPU_INFO_SOURCE}" | grep -qv procfs); then
-    CPU_INFO_SOURCE="${CPU_INFO_SOURCE} procfs"
-  fi
-  value=$(grep "cpu MHz" /proc/cpuinfo 2>/dev/null | grep -o "[0-9]*" | head -n 1 | awk '{print int($0*1000000)}')
-  [ -n "$value" ] && CPU_FREQ="$value"
-fi
-
-freq_units="$(echo "${CPU_FREQ}" | cut -f 2 -d ' ')"
-
-case "${freq_units}" in
-  GHz)
-    value="$(echo "${CPU_FREQ}" | cut -f 1 -d ' ')"
-    CPU_FREQ="$((value * 1000 * 1000 * 1000))"
-    ;;
-  MHz)
-    value="$(echo "${CPU_FREQ}" | cut -f 1 -d ' ')"
-    CPU_FREQ="$((value * 1000 * 1000))"
-    ;;
-  KHz)
-    value="$(echo "${CPU_FREQ}" | cut -f 1 -d ' ')"
-    CPU_FREQ="$((value * 1000))"
-    ;;
-  *) ;;
-
-esac
-
-
-
-# -------------------------------------------------------------------------------------------------
-# Detect whether the node is kubernetes node
-
-HOST_IS_K8S_NODE="false"
-
-if [ -n "${KUBERNETES_SERVICE_HOST}" ] && [ -n "${KUBERNETES_SERVICE_PORT}" ]; then
-  # These env vars are set for every container managed by k8s.
-  HOST_IS_K8S_NODE="true"
-elif pgrep "kubelet"; then
-  # The kubelet is the primary "node agent" that runs on each node.
-  HOST_IS_K8S_NODE="true"
-fi
-
-# ------------------------------------------------------------------------------------------------
-# Detect instance metadata for VMs running on cloud providers
-
-CLOUD_TYPE="unknown"
-CLOUD_INSTANCE_TYPE="unknown"
-CLOUD_INSTANCE_REGION="unknown"
-
-# if [ "${VIRTUALIZATION}" != "none" ] && command -v curl > /dev/null 2>&1; then
-#   # Try AWS IMDSv2
-#   if [ "${CLOUD_TYPE}" = "unknown" ]; then
-#     AWS_IMDS_TOKEN="$(curl --fail -s -m 5 --noproxy "*" -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")"
-#     if [ -n "${AWS_IMDS_TOKEN}" ]; then
-#       CLOUD_TYPE="AWS"
-#       CLOUD_INSTANCE_TYPE="$(curl --fail -s -m 5 --noproxy "*" -H "X-aws-ec2-metadata-token: $AWS_IMDS_TOKEN" -v "http://169.254.169.254/latest/meta-data/instance-type" 2> /dev/null)"
-#       CLOUD_INSTANCE_REGION="$(curl --fail -s -m 5 --noproxy "*" -H "X-aws-ec2-metadata-token: $AWS_IMDS_TOKEN" -v "http://169.254.169.254/latest/meta-data/placement/region" 2> /dev/null)"
-#     fi
-#   fi
-
-#   # Try GCE computeMetadata v1
-#   if [ "${CLOUD_TYPE}" = "unknown" ]; then
-#     if [ -n "$(curl --fail -s -m 5 --noproxy "*" -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1")" ]; then
-#       CLOUD_TYPE="GCP"
-#       CLOUD_INSTANCE_TYPE="$(curl --fail -s -m 5 --noproxy "*" -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/machine-type")"
-#       [ -n "$CLOUD_INSTANCE_TYPE" ] && CLOUD_INSTANCE_TYPE=$(basename "$CLOUD_INSTANCE_TYPE")
-#       CLOUD_INSTANCE_REGION="$(curl --fail -s -m 5 --noproxy "*" -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/zone")"
-#       [ -n "$CLOUD_INSTANCE_REGION" ] && CLOUD_INSTANCE_REGION=$(basename "$CLOUD_INSTANCE_REGION") && CLOUD_INSTANCE_REGION=${CLOUD_INSTANCE_REGION%-*}
-#     fi
-#   fi
-
-#   # TODO: needs to be tested in Microsoft Azure
-#   # Try Azure IMDS
-#   # if [ "${CLOUD_TYPE}" = "unknown" ]; then
-#   #   AZURE_IMDS_DATA="$(curl --fail -s -m 5 -H "Metadata: true" --noproxy "*" "http://169.254.169.254/metadata/instance?version=2021-10-01")"
-#   #   if [ -n "${AZURE_IMDS_DATA}" ]; then
-#   #     CLOUD_TYPE="Azure"
-#   #     CLOUD_INSTANCE_TYPE="$(curl --fail -s -m 5 -H "Metadata: true" --noproxy "*" "http://169.254.169.254/metadata/instance/compute/vmSize?version=2021-10-01&format=text")"
-#   #     CLOUD_INSTANCE_REGION="$(curl --fail -s -m 5 -H "Metadata: true" --noproxy "*" "http://169.254.169.254/metadata/instance/compute/location?version=2021-10-01&format=text")"
-#   #   fi
-#   # fi
-# fi
-
-
+# Every text value of JSON_DATA: all variables whose names start like this
+for name in HOSTNAME ${!HOST_PUBLIC_IP@} ${!HOST_OS_@} ${!CONTAINER_@} ${!SYSTEM_@}; do
+  printf -v "$name" '%s' "$(escape_json "${!name}")"
+done
 
 if [ -z "$HOTHOST_MONITOR_INTERVAL" ]
 then
@@ -532,45 +406,13 @@ do
   DISK_USED=$((DISK_USED * 1024))
   DISK_AVAILABLE=$((DISK_AVAILABLE * 1024))
 
-  # Detect the total system RAM
+  detect_memory /proc/meminfo
 
-  TOTAL_RAM="unknown"
-  RAM_DETECTION="none"
-
-   if [ "${KERNEL_NAME}" = FreeBSD ]; then
-    RAM_DETECTION="sysctl"
-    TOTAL_RAM="$(sysctl -n hw.physmem)"
-  elif [ "${KERNEL_NAME}" = Darwin ]; then
-    RAM_DETECTION="sysctl"
-    TOTAL_RAM="$(sysctl -n hw.physmem)"
-  elif [ -f /proc/meminfo ]; then
-    RAM_DETECTION="procfs"
-    TOTAL_RAM="$(grep -F MemTotal /proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    FREE_RAM="$(grep -F MemAvailable /proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    TOTAL_SWAP="$(grep -F SwapTotal /proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    FREE_SWAP="$(grep -F SwapFree /proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-
-    TOTAL_RAM="$((TOTAL_RAM * 1024))"
-    FREE_RAM="$((FREE_RAM * 1024))"
-    TOTAL_SWAP="$((TOTAL_SWAP * 1024))"
-    FREE_SWAP="$((FREE_SWAP * 1024))"
-   elif [ -f /host/proc/meminfo ]; then
-    RAM_DETECTION="procfs"
-    TOTAL_RAM="$(grep -F MemTotal /host/proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    FREE_RAM="$(grep -F MemAvailable /host/proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    TOTAL_SWAP="$(grep -F SwapTotal /host/proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-    FREE_SWAP="$(grep -F SwapFree /host/proc/meminfo | cut -f 2 -d ':' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -f 1 -d ' ')"
-
-    TOTAL_RAM="$((TOTAL_RAM * 1024))"
-    FREE_RAM="$((FREE_RAM * 1024))"
-    TOTAL_SWAP="$((TOTAL_SWAP * 1024))"
-    FREE_SWAP="$((FREE_SWAP * 1024))"
-  fi
   SYSTEM_TOTAL_PROCESSES=`$pscommand -eo pid | wc -l`
 
   # Detect process RSS information  
   # if free ram is less then 80% of total ram, send 10 processes, otherwise send 100 processes
-  if [ $FREE_RAM -lt $((TOTAL_RAM * 80 / 100)) ]; then
+  if [ "$SYSTEM_FREE_RAM" -lt $((SYSTEM_TOTAL_RAM * 80 / 100)) ] 2>/dev/null; then
     process_output=`$pscommand -eo rss,command --sort -rss | head -n 11 | sed '1d'`
   else
     # more debug might be needed 
@@ -599,49 +441,49 @@ do
   PROC="{$JSON_PROCESS}"
   PROC_DATA="{
     \"IS_RESTART\":\"${IS_RESTART}\",
-    \"SYSTEM_FREE_RAM\":\"${FREE_RAM}\",
-    \"SYSTEM_TOTAL_RAM\":\"${TOTAL_RAM}\",
+    \"SYSTEM_FREE_RAM\":\"${SYSTEM_FREE_RAM}\",
+    \"SYSTEM_TOTAL_RAM\":\"${SYSTEM_TOTAL_RAM}\",
     \"SYSTEM_TOTAL_PROCESSES\":\"${SYSTEM_TOTAL_PROCESSES}\",
     \"PROCESS\":"{$JSON_PROCESS}"
   }"
   JSON_DATA="{
-    \"CONTAINER_OS_NAME\":\"${CONTAINER_NAME}\",
-    \"CONTAINER_OS_ID\": \"${CONTAINER_ID}\",
-    \"CONTAINER_OS_ID_LIKE\": \"${CONTAINER_ID_LIKE}\",
-    \"CONTAINER_OS_VERSION\": \"${CONTAINER_VERSION}\",
-    \"CONTAINER_OS_VERSION_ID\": \"${CONTAINER_VERSION_ID}\",
-    \"CONTAINER_OS_DETECTION\": \"${CONTAINER_OS_DETECTION}\",
-    \"CONTAINER_IS_OFFICIAL_IMAGE\": \"${CONTAINER_IS_OFFICIAL_IMAGE}\",
+    \"CONTAINER_OS_NAME\":\"${CONTAINER_OS_NAME}\",
+    \"CONTAINER_OS_ID\":\"${CONTAINER_OS_ID}\",
+    \"CONTAINER_OS_ID_LIKE\":\"${CONTAINER_OS_ID_LIKE}\",
+    \"CONTAINER_OS_VERSION\":\"${CONTAINER_OS_VERSION}\",
+    \"CONTAINER_OS_VERSION_ID\":\"${CONTAINER_OS_VERSION_ID}\",
+    \"CONTAINER_OS_DETECTION\":\"${CONTAINER_OS_DETECTION}\",
+    \"CONTAINER_IS_OFFICIAL_IMAGE\":\"false\",
     \"HOST_NAME\":\"${HOSTNAME}\",
-    \"HOST_OS_NAME\":\"${HOST_NAME}\",
-    \"HOST_OS_ID\":\"${HOST_ID}\",
-    \"HOST_OS_ID_LIKE\":\"${HOST_ID_LIKE}\",
-    \"HOST_OS_VERSION\":\"${HOST_VERSION}\",
-    \"HOST_OS_VERSION_ID\":\"${HOST_VERSION_ID}\",
+    \"HOST_OS_NAME\":\"${HOST_OS_NAME}\",
+    \"HOST_OS_ID\":\"${HOST_OS_ID}\",
+    \"HOST_OS_ID_LIKE\":\"${HOST_OS_ID_LIKE}\",
+    \"HOST_OS_VERSION\":\"${HOST_OS_VERSION}\",
+    \"HOST_OS_VERSION_ID\":\"${HOST_OS_VERSION_ID}\",
     \"HOST_OS_DETECTION\":\"${HOST_OS_DETECTION}\",
     \"HOST_IS_K8S_NODE\":\"${HOST_IS_K8S_NODE}\",
-    \"SYSTEM_KERNEL_NAME\":\"${KERNEL_NAME}\",
-    \"SYSTEM_KERNEL_VERSION\":\"${KERNEL_VERSION}\",
-    \"SYSTEM_ARCHITECTURE\":\"${ARCHITECTURE}\",
-    \"SYSTEM_VIRTUALIZATION\":\"${VIRTUALIZATION}\",
-    \"SYSTEM_VIRT_DETECTION\":\"${VIRT_DETECTION}\",
-    \"SYSTEM_CONTAINER\":\"${CONTAINER}\",
-    \"SYSTEM_CONTAINER_DETECTION\":\"${CONT_DETECTION}\",
-    \"SYSTEM_CPU_LOGICAL_CPU_COUNT\":\"${LCPU_COUNT}\",
-    \"SYSTEM_CPU_VENDOR\":\"${CPU_VENDOR}\",
-    \"SYSTEM_CPU_MODEL\":\"${CPU_MODEL}\",
-    \"SYSTEM_CPU_FREQ\":\"${CPU_FREQ}\",
-    \"SYSTEM_CPU_DETECTION\":\"${CPU_INFO_SOURCE}\",
-    \"SYSTEM_TOTAL_RAM\":\"${TOTAL_RAM}\",
-    \"SYSTEM_FREE_RAM\":\"${FREE_RAM}\",
-    \"SYSTEM_TOTAL_SWAP\":\"${TOTAL_SWAP}\",
-    \"SYSTEM_FREE_SWAP\":\"${TOTAL_SWAP}\",
-    \"SYSTEM_RAM_DETECTION\":\"${RAM_DETECTION}\",
-    \"SYSTEM_TOTAL_DISK_SIZE\":\"${DISK_SIZE}\",
-    \"SYSTEM_DISK_DETECTION\":\"${DISK_DETECTION}\",
-    \"INSTANCE_CLOUD_TYPE\":\"${CLOUD_TYPE}\",
-    \"INSTANCE_CLOUD_INSTANCE_TYPE\":\"${CLOUD_INSTANCE_TYPE}\",
-    \"INSTANCE_CLOUD_INSTANCE_REGION\":\"${CLOUD_INSTANCE_REGION}\",
+    \"SYSTEM_KERNEL_NAME\":\"${SYSTEM_KERNEL_NAME}\",
+    \"SYSTEM_KERNEL_VERSION\":\"${SYSTEM_KERNEL_VERSION}\",
+    \"SYSTEM_ARCHITECTURE\":\"${SYSTEM_ARCHITECTURE}\",
+    \"SYSTEM_VIRTUALIZATION\":\"${SYSTEM_VIRTUALIZATION}\",
+    \"SYSTEM_VIRT_DETECTION\":\"${SYSTEM_VIRT_DETECTION}\",
+    \"SYSTEM_CONTAINER\":\"${SYSTEM_CONTAINER}\",
+    \"SYSTEM_CONTAINER_DETECTION\":\"${SYSTEM_CONTAINER_DETECTION}\",
+    \"SYSTEM_CPU_LOGICAL_CPU_COUNT\":\"${SYSTEM_CPU_LOGICAL_CPU_COUNT}\",
+    \"SYSTEM_CPU_VENDOR\":\"${SYSTEM_CPU_VENDOR}\",
+    \"SYSTEM_CPU_MODEL\":\"${SYSTEM_CPU_MODEL}\",
+    \"SYSTEM_CPU_FREQ\":\"${SYSTEM_CPU_FREQ}\",
+    \"SYSTEM_CPU_DETECTION\":\"${SYSTEM_CPU_DETECTION}\",
+    \"SYSTEM_TOTAL_RAM\":\"${SYSTEM_TOTAL_RAM}\",
+    \"SYSTEM_FREE_RAM\":\"${SYSTEM_FREE_RAM}\",
+    \"SYSTEM_TOTAL_SWAP\":\"${SYSTEM_TOTAL_SWAP}\",
+    \"SYSTEM_FREE_SWAP\":\"${SYSTEM_FREE_SWAP}\",
+    \"SYSTEM_RAM_DETECTION\":\"${SYSTEM_RAM_DETECTION}\",
+    \"SYSTEM_TOTAL_DISK_SIZE\":\"\",
+    \"SYSTEM_DISK_DETECTION\":\"\",
+    \"INSTANCE_CLOUD_TYPE\":\"unknown\",
+    \"INSTANCE_CLOUD_INSTANCE_TYPE\":\"unknown\",
+    \"INSTANCE_CLOUD_INSTANCE_REGION\":\"unknown\",
     \"DISK_USED\":\"${DISK_USED}\",
     \"DISK_AVAIL\":\"${DISK_AVAILABLE}\",
     \"HOST_PUBLIC_IP\":\"${HOST_PUBLIC_IP}\",

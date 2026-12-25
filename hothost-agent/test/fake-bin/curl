@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Answers instead of the two public services, so the tests need no internet.
+# Requests to the local server go to the real curl: its path is in REAL_CURL.
+for argument in "$@"; do
+  case "$argument" in
+    https://www.cloudflare.com/cdn-cgi/trace) printf 'ip=192.0.2.1\nloc=UA\n'; exit ;;
+    ifconfig.me) printf '<p class="error">\nnot an IP</p>'; exit ;;
+    http://127.0.0.1:*) exec "$REAL_CURL" "$@" ;;
+  esac
+done
+echo "fake curl: unexpected request" >&2
+exit 1

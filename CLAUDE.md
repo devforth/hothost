@@ -33,7 +33,7 @@ Default local admin credentials (only in `ENV=local`): `admin` / `123456` (see `
 
 Docker image builds: `server/build.sh` and `hothost-agent/build.sh` build and push to Docker Hub. The version is hardcoded at the top of each script — bump it there when releasing.
 
-Tests live in `server/test/` and cover only the HTTP monitor API. There is no linter configured.
+Server tests live in `server/test/` and cover only the HTTP monitor API. Agent tests live in `hothost-agent/test/`, run them with `bash hothost-agent/test/run.sh` (needs bash, curl, ps and python3). There is no linter configured.
 
 ## Architecture notes
 
