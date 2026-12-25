@@ -3,11 +3,11 @@ import { useState } from "react";
 import { apiFetch, getData } from "../../../FetchApi";
 import { useRef, useEffect } from "react";
 import HttpMonitoringTable from "../HttpMonitoringTable/HttpMonitoringTable";
-import validator from "validator";
-import { Toast } from "flowbite-react";
+import { Spinner, Toast } from "flowbite-react";
 import ToggleButton from "../ToggleButton/ToggleButton.jsx";
 import AddHostBtn from "../../Components/AddHostBtn/AddHostBtn";
 import InputExplanation from "../Settings/InputExplanation.jsx";
+import { getOrigin, isHttpUrl, normalizeUrl } from "./httpUrl.js";
 
 const HttpMonitor = ({ cookieExist }) => {
 
@@ -57,6 +57,9 @@ const HttpMonitor = ({ cookieExist }) => {
   const [urlError, setUrlError] = useState(false);
   const [keyWordError, setKeyWordError] = useState(false);
   const [status, setStatus] = useState("fullfield");
+  const [isSaving, setIsSaving] = useState(false);
+  // changes every time the form is opened, see sendNewMonitor
+  const formOpenCount = useRef(0);
   const [monitoringHttpData, setMonitoringHttpData] = useState([]);
 
   const resetFieds = function () {
@@ -64,6 +67,13 @@ const HttpMonitor = ({ cookieExist }) => {
     setLoginInp("");
     setPasswordInp("");
     setKeyWordInp("");
+  };
+
+  const clearErrors = () => {
+    setUrlError(false);
+    setLoginError(false);
+    setPasswordError(false);
+    setKeyWordError(false);
   };
 
   const updateInterval = value => {
@@ -96,7 +106,8 @@ const HttpMonitor = ({ cookieExist }) => {
     return () => {
       clearInterval(intervalId);
     };
-  }, []);
+    // visitors without a login get fewer fields, so load again after login
+  }, [cookieExist]);
 
   // getSettings requires login, while this page is also shown in public view
   useEffect(() => {
@@ -113,21 +124,33 @@ const HttpMonitor = ({ cookieExist }) => {
     fetchGlobalSettings();
   }, [cookieExist]);
 
+  // the server only tells that a password is saved, never the password itself
+  const savedMonitor = edditingMonitor && monitoringHttpData.find((el) => el.id === lastCHangedMonitorId);
+  const siteIsChanged = getOrigin(monitorUrlInp) !== getOrigin(savedMonitor?.url);
+  // the saved password is not sent to another site
+  const passwordIsNeededAgain = savedMonitor?.hasPassword && siteIsChanged && basicAuthChk;
+
   const changeMonitorSetting = function (id) {
-    setLastCHangedMonitorId(id);
     const findingHost = monitoringHttpData.filter((el) => el.id === id)[0];
+    // still the public data without login and full url, saving it would erase them
+    if (findingHost && findingHost.hasPassword === undefined) {
+      fetchData();
+      // redirects to the login page if the session has ended
+      getData("getSettings");
+      return;
+    }
+    formOpenCount.current++;
+    setLastCHangedMonitorId(id);
+    clearErrors();
     if (findingHost) {
       setMonitorUrlInp(findingHost.url);
       updateInterval(findingHost.interval);
-      if (findingHost.login) {
-        setBasicAuthChk(!basicAuthChk);
-        setLoginInp(findingHost.login);
-        setPasswordInp(findingHost.password);
-      }
+      setBasicAuthChk(!!findingHost.login);
+      setLoginInp(findingHost.login || "");
+      setPasswordInp("");
       setMonitorTypeSlt(findingHost.monitor_type);
-      if (findingHost.monitor_type !== "status_code") {
-        setKeyWordInp(findingHost.keyWord);
-      }
+      setKeyWordInp(String(findingHost.keyWord ?? ""));
+      setCaseSensitiveChk(!findingHost.caseInsensitive);
       setIgnoreSslErrorsChk(!!findingHost.ignoreSslErrors);
       updateDownConfirmations(findingHost.downConfirmations ?? globalHttpIssueConfirmations);
     }
@@ -149,25 +172,68 @@ const HttpMonitor = ({ cookieExist }) => {
   const keywordInpEl = useRef(null);
 
   const setVisable = () => {
+    formOpenCount.current++;
+    // the form is shared with editing, do not show data of the last edited monitor
+    resetFieds();
+    clearErrors();
+    setMonitorIntervalRng("30");
+    setBasicAuthChk(false);
+    setMonitorTypeSlt("status_code");
+    setCaseSensitiveChk(true);
+    setIgnoreSslErrorsChk(false);
     setDownConfirmations(globalHttpIssueConfirmations);
     setMonitorIsVisible(!monitorIsVisible);
   }
+
+  const checkUrl = () => {
+    if (!checkInputs(monitorUrlInp.trim(), urlInpEl, setUrlError)) return false;
+    if (!isHttpUrl(normalizeUrl(monitorUrlInp))) {
+      setUrlError("Field value must be url");
+      urlInpEl.current.focus();
+      return false;
+    }
+    return true;
+  };
+
+  const showSaveError = () => {
+    setEditError(true);
+    setTimeout(() => {
+      setEditError(false);
+    }, 5000);
+  };
+
+  // the server answers only after the first check of the monitor, it may take seconds
+  const sendMonitor = async (body, route) => {
+    setIsSaving(true);
+    try {
+      return await apiFetch(body, route);
+    } catch (e) {
+      return { error: "Request failed" };
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const sendNewMonitor = async (body) => {
+    const openCount = formOpenCount.current;
+    const data = await sendMonitor(body, "add_http_monitor");
+    if (data?.data) {
+      // the user may have opened another monitor meanwhile, keep its data
+      if (openCount === formOpenCount.current) {
+        resetFieds();
+      }
+      setMonitoringHttpData(data.data);
+    } else {
+      showSaveError();
+    }
+  };
 
   const addHttpMonitor = async function () {
     let body = {};
     let validationIsOk = false;
 
-    if (checkInputs(monitorUrlInp, urlInpEl, setUrlError)) {
-      validationIsOk = true;
-      if (
-        !validator.isURL(monitorUrlInp) &&
-        monitorUrlInp.includes("locallhost")
-      ) {
-        setUrlError("Field value must be url");
-        urlInpEl.current.focus();
-        validationIsOk = false;
-      }
-    } else return;
+    if (!checkUrl()) return;
+    validationIsOk = true;
     // add Rss Parser
     if (monitorTypeSlt === "rss_parser") {
       body = {
@@ -195,11 +261,7 @@ const HttpMonitor = ({ cookieExist }) => {
         },
       };
       if (validationIsOk) {
-        const data = await apiFetch(body, "add_http_monitor");
-        if (data) {
-          resetFieds();
-          setMonitoringHttpData(data.data);
-        }
+        await sendNewMonitor(body);
       }
       return;
     }
@@ -214,7 +276,7 @@ const HttpMonitor = ({ cookieExist }) => {
       } else return;
 
       if (monitorTypeSlt !== "status_code") {
-        if (checkInputs(keyWordInp, keywordInpEl, setKeyWordError)) {
+        if (checkInputs(keyWordInp.trim(), keywordInpEl, setKeyWordError)) {
           validationIsOk = true;
         } else return;
       }
@@ -231,15 +293,11 @@ const HttpMonitor = ({ cookieExist }) => {
         down_confirmations: downConfirmationsValue,
       };
       if (validationIsOk) {
-        const data = await apiFetch(body, "add_http_monitor");
-        if (data) {
-          resetFieds();
-          setMonitoringHttpData(data.data);
-        }
+        await sendNewMonitor(body);
       }
     } else {
       if (monitorTypeSlt !== "status_code") {
-        if (checkInputs(keyWordInp, keywordInpEl, setKeyWordError)) {
+        if (checkInputs(keyWordInp.trim(), keywordInpEl, setKeyWordError)) {
           validationIsOk = true;
         } else return;
       }
@@ -256,15 +314,30 @@ const HttpMonitor = ({ cookieExist }) => {
         down_confirmations: downConfirmationsValue,
       };
       if (validationIsOk) {
-        const data = await apiFetch(body, "add_http_monitor");
-        if (data) {
-          resetFieds();
-          setMonitoringHttpData(data.data);
-        }
+        await sendNewMonitor(body);
       }
     }
   };
   const editHttpMonitor = async (id) => {
+    if (!checkUrl()) return;
+    if (
+      passwordIsNeededAgain &&
+      !checkInputs(passwordInp, passwordInpEl, setPasswordError)
+    ) {
+      return;
+    }
+    if (basicAuthChk && monitorTypeSlt !== "rss_parser") {
+      if (!checkInputs(loginInp, loginInpEl, setLoginError)) return;
+      // auth was off before, so there is no saved password to keep
+      // without hasPassword the session has ended, let the server answer 401
+      if (savedMonitor?.hasPassword !== undefined && !savedMonitor.login && !checkInputs(passwordInp, passwordInpEl, setPasswordError)) return;
+    }
+    if (
+      ["keyword_exist", "keyword_not_exist"].includes(monitorTypeSlt) &&
+      !checkInputs(keyWordInp.trim(), keywordInpEl, setKeyWordError)
+    ) {
+      return;
+    }
     const body = {
       URL: monitorUrlInp,
       enable_auth: basicAuthChk,
@@ -279,15 +352,16 @@ const HttpMonitor = ({ cookieExist }) => {
       id,
     };
 
-    const data = await apiFetch(body, "edit_http_monitor");
+    const openCount = formOpenCount.current;
+    const data = await sendMonitor(body, "edit_http_monitor");
     if (!data.error) {
-      setEdditingMonitor(false);
-      setMonitorIsVisible(false);
+      if (openCount === formOpenCount.current) {
+        setEdditingMonitor(false);
+        setMonitorIsVisible(false);
+      }
+      fetchData();
     } else {
-      setEditError(true);
-      setTimeout(() => {
-        setEditError(false);
-      }, 5000);
+      showSaveError();
     }
   };
   return (
@@ -349,12 +423,24 @@ const HttpMonitor = ({ cookieExist }) => {
           onChange={(e) => {
             setMonitorUrlInp(e.target.value);
             setUrlError(false);
+            // whether the password is required depends on the address
+            setPasswordError(false);
           }}
           type="text"
           placeholder="https://example.com"
           required
           className="bg-gray-50 border mb-5 border-gray-300 text-gray-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 dark:bg-gray-700 dark:border-gray-600 dark:placeholder-gray-400 dark:text-white"
         />
+        {passwordIsNeededAgain ? (
+          <p
+            id="siteChangedNote"
+            role="status"
+            className="mb-5 -mt-3 text-sm text-yellow-700 dark:text-yellow-300"
+          >
+            You changed the site address. The saved password will not be sent to
+            the new site, enter the password again below.
+          </p>
+        ) : null}
 
         <label
           htmlFor="monitor_interval"
@@ -421,11 +507,15 @@ const HttpMonitor = ({ cookieExist }) => {
             ></InputExplanation>
           </div>
         ) : null}
-        {monitorTypeSlt !== "rss_parser" ? (
+        {monitorTypeSlt !== "rss_parser" || basicAuthChk ? (
           <ToggleButton
             text={"Enable basic auth"}
             value={basicAuthChk}
-            toggle={() => setBasicAuthChk(!basicAuthChk)}
+            toggle={() => {
+              setBasicAuthChk(!basicAuthChk);
+              setLoginError(false);
+              setPasswordError(false);
+            }}
           />
         ) : null}
         <div id="baseAuth" className={`${basicAuthChk ? "" : "hidden"}`}>
@@ -467,6 +557,14 @@ const HttpMonitor = ({ cookieExist }) => {
             }}
             id="password"
             type="password"
+            autoComplete="new-password"
+            placeholder={
+              passwordIsNeededAgain
+                ? "Enter the password for the new site address"
+                : savedMonitor?.hasPassword
+                  ? "Password is saved, leave empty to keep it"
+                  : ""
+            }
             className="bg-gray-50 border mb-5 border-gray-300 text-gray-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 dark:bg-gray-600 dark:border-gray-500 dark:placeholder-gray-400 dark:text-white"
           />
         </div>
@@ -487,6 +585,7 @@ const HttpMonitor = ({ cookieExist }) => {
             id="monitor_type"
             onChange={(e) => {
               setMonitorTypeSlt(e.target.value);
+              clearErrors();
             }}
             name="monitor_type"
             className="bg-gray-50 border border-gray-300 text-gray-900 text-sm rounded-lg focus:ring-blue-500 focus:border-blue-500 block w-full p-2.5 dark:bg-gray-700 dark:border-gray-600 dark:placeholder-gray-400 dark:text-white dark:focus:ring-blue-500 dark:focus:border-blue-500"
@@ -538,13 +637,22 @@ const HttpMonitor = ({ cookieExist }) => {
               addHttpMonitor();
             }
           }}
-          disabled={passwordError || urlError || keyWordError || loginError}
-          className={` ${passwordError || urlError || keyWordError || loginError
+          disabled={isSaving || passwordError || urlError || keyWordError || loginError}
+          className={` ${isSaving || passwordError || urlError || keyWordError || loginError
             ? "disabled"
             : null
             } mr-2 text-white bg-blue-700 hover:bg-blue-800 focus:ring-4 focus:outline-none focus:ring-blue-300 font-medium rounded-lg text-sm px-5 py-2.5 text-center dark:bg-blue-600 dark:hover:bg-blue-700 dark:focus:ring-blue-800 disabled:hover:bg-gray-500 disabled:hover:dark:bg-gray-500 disabled:dark:bg-gray-500 disabled:bg-gray-500`}
         >
-          {edditingMonitor ? "Save" : "Submit"}
+          {isSaving ? (
+            <span className="flex items-center gap-2">
+              <Spinner size="sm" />
+              {edditingMonitor ? "Saving..." : "Submitting..."}
+            </span>
+          ) : edditingMonitor ? (
+            "Save"
+          ) : (
+            "Submit"
+          )}
         </button>
         <button
           type="button"
@@ -595,7 +703,7 @@ const HttpMonitor = ({ cookieExist }) => {
                 ></path>
               </svg>
             </div>
-            <p className="ml-1"> Can`t edit monitor</p>
+            <p className="ml-1"> Can`t save monitor</p>
             <div className="ml-3 text-sm font-normal"></div>
             <Toast.Toggle />
           </Toast>
